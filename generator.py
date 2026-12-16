@@ -70,14 +70,17 @@ async def generate_direct_link(url: str) -> dict:
     }
 
 
-async def generate_protected_link(url: str, site: dict | None = None) -> dict:
+async def generate_protected_link(url: str, site: dict | None = None,
+                                  shorten_target: str | None = None) -> dict:
     """Protect a link, shortening it first via `site` if one is provided.
 
     `site` is a dict with 'domain' and 'api_key' keys (from db.get_default_site).
     Falls back to direct protection when no site is configured.
     """
     if site and site.get("domain") and site.get("api_key"):
-        short_url = await shorten_with_site(url, site["domain"], site["api_key"])
+        # shorten_target = our tracking redirect page (counts shortener views);
+        # it forwards visitors to `url` once the shortener is completed.
+        short_url = await shorten_with_site(shorten_target or url, site["domain"], site["api_key"])
         data = await _vercel_protect(short_url)
         return {
             "id":                   None,  # no delete support on this backend
