@@ -1103,6 +1103,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
+    from health import start_health_server
+    start_health_server()
     app = Application.builder().token(BOT_TOKEN).post_init(notify_admins_on_startup).build()
 
     # Commands
