@@ -39,6 +39,12 @@ from db import (
     get_user_mode,
     set_active_site,
     get_active_site_id,
+    log_link,
+    get_user_stats,
+    get_recent_links,
+    get_global_stats,
+    create_tracked_link,
+    get_site_views,
 )
 from generator import generate_direct_link, generate_protected_link
 
@@ -50,6 +56,9 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+# Public URL of THIS bot service (used for the view-counting redirect page).
+# Render sets RENDER_EXTERNAL_URL automatically; set PUBLIC_URL to override.
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
 FORCE_SUB_CHANNEL = os.environ.get("FORCE_SUB_CHANNEL", "")  # e.g. @yourchannel
 
 # ── /start screen branding ───────────────────────────────────────────────────
@@ -260,6 +269,134 @@ def build_dashboard_section_keyboard() -> InlineKeyboardMarkup:
 
 # ── Sites Manager ─────────────────────────────────────────────────────────────
 
+# ── Statistics ────────────────────────────────────────────────────────────────
+
+def record_link(user_id: int, url: str, site: dict | None, success: bool, error: str = "", code: str | None = None):
+    """Log a link attempt; never let a stats failure break link generation."""
+    try:
+        log_link(
+            user_id, url,
+            site["id"] if site else None,
+            site["domain"] if site else "",
+            success, error, code,
+        )
+    except Exception as e:
+        log.warning(f"Could not record stats: {e}")
+
+def _fmt_ts(ts) -> str:
+    return ts.strftime("%d %b %Y, %H:%M UTC") if ts else "—"
+
+def _site_label(domain: str) -> str:
+    return site_display_name(domain) if domain else "Direct Protect"
+
+def build_stats_text(user_id: int) -> str:
+    sc = lambda s: escape(smallcaps(s))
+    st = get_user_stats(user_id)
+    rate = f"{(st['success'] / st['total'] * 100):.0f}%" if st["total"] else "—"
+    lines = [
+        f"📊 {sc('Your Statistics')}",
+        DIVIDER,
+        f"🔗 {sc('Total links')}: {st['total']}",
+        f"✅ {sc('Successful')}: {st['success']}  \\|  ❌ {sc('Failed')}: {st['failed']}",
+        f"🎯 {sc('Success rate')}: {escape(rate)}",
+        "",
+        f"📅 {sc('Today')}: {st['today']}",
+        f"🗓️ {sc('Last 7 days')}: {st['week']}",
+        f"📆 {sc('Last 30 days')}: {st['month']}",
+        "",
+        f"🛡️ {sc('Direct protect')}: {st['direct']}",
+        f"⚡ {sc('Via shortener')}: {st['shortener']}",
+    ]
+    lines += [
+        "",
+        f"👁 {sc('Shortener views')}",
+        f"{sc('Total')}: {st['views_total']}  \\|  {sc('Unique')}: {st['views_unique']}",
+        f"{sc('Today')}: {st['views_today']}  \\|  {sc('7d')}: {st['views_week']}  \\|  {sc('30d')}: {st['views_month']}",
+    ]
+    if st["top_links"]:
+        lines += ["", f"🔥 {sc('Top links by views')}"]
+        for i, tl in enumerate(st["top_links"], 1):
+            short = tl["url"] if len(tl["url"]) <= 30 else tl["url"][:27] + "..."
+            lines.append(f"{i}\\. {escape(short)} — {tl['views']}")
+    if st["top_sites"]:
+        lines += ["", f"🌐 {sc('Top sites')}"]
+        for i, (domain, n) in enumerate(st["top_sites"], 1):
+            lines.append(f"{i}\\. {escape(_site_label(domain))} — {n}")
+    lines += ["", f"🕒 {sc('Last activity')}: {escape(_fmt_ts(st['last_ts']))}"]
+    return bold_all("\n".join(lines))
+
+def build_stats_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    if is_admin(user_id):
+        rows.append([InlineKeyboardButton("🌍 Global Stats", callback_data="stats_global")])
+    rows.append([InlineKeyboardButton("◀️ Back to Dashboard", callback_data="show_dashboard")])
+    return InlineKeyboardMarkup(rows)
+
+def build_history_text(user_id: int) -> str:
+    sc = lambda s: escape(smallcaps(s))
+    items = get_recent_links(user_id, 10)
+    lines = [f"🕓 {sc('Recent Activity')}", DIVIDER]
+    if not items:
+        lines.append(sc("No links generated yet. Send me a link to get started."))
+    for it in items:
+        icon = "✅" if it["success"] else "❌"
+        short = it["url"] if len(it["url"]) <= 38 else it["url"][:35] + "..."
+        lines.append(f"{icon} {escape(short)}")
+        views = f" • 👁 {it['views']}" if it.get("views") is not None else ""
+        lines.append(f"   {escape(_site_label(it['site_domain']))}{views} • {escape(_fmt_ts(it['ts']))}")
+    return bold_all("\n".join(lines))
+
+def build_global_stats_text() -> str:
+    sc = lambda s: escape(smallcaps(s))
+    g = get_global_stats()
+    lines = [
+        f"🌍 {sc('Global Statistics')}",
+        DIVIDER,
+        f"👥 {sc('Users')}: {g['users_total']}  \\|  ✅ {sc('Approved')}: {g['users_approved']}  \\|  ⏳ {sc('Pending')}: {g['users_pending']}",
+        f"🔥 {sc('Active (7d)')}: {g['active_7d']}",
+        "",
+        f"🔗 {sc('Total links')}: {g['total']}",
+        f"✅ {sc('Successful')}: {g['success']}  \\|  ❌ {sc('Failed')}: {g['failed']}",
+        f"📅 {sc('Today')}: {g['today']}",
+        f"🗓️ {sc('Last 7 days')}: {g['week']}",
+        f"📆 {sc('Last 30 days')}: {g['month']}",
+        "",
+        f"🛡️ {sc('Direct protect')}: {g['direct']}",
+        f"⚡ {sc('Via shortener')}: {g['shortener']}",
+    ]
+    lines += [
+        "",
+        f"👁 {sc('Shortener views')}",
+        f"{sc('Total')}: {g['views_total']}  \\|  {sc('Unique')}: {g['views_unique']}",
+        f"{sc('Today')}: {g['views_today']}  \\|  {sc('7d')}: {g['views_week']}  \\|  {sc('30d')}: {g['views_month']}",
+    ]
+    if g["top_view_sites"]:
+        lines += ["", f"📈 {sc('Views by site')}"]
+        for i, (domain, n) in enumerate(g["top_view_sites"], 1):
+            lines.append(f"{i}\\. {escape(_site_label(domain))} — {n}")
+    if g["top_users"]:
+        lines += ["", f"🏆 {sc('Top users')}"]
+        for i, (name, n) in enumerate(g["top_users"], 1):
+            lines.append(f"{i}\\. {escape(name)} — {n}")
+    if g["top_sites"]:
+        lines += ["", f"🌐 {sc('Top sites')}"]
+        for i, (domain, n) in enumerate(g["top_sites"], 1):
+            lines.append(f"{i}\\. {escape(_site_label(domain))} — {n}")
+    return bold_all("\n".join(lines))
+
+
+async def generate_tracked(user_id: int, url: str, site: dict | None) -> dict:
+    """Generate a protected link. In shortener mode the shortener points to our
+    own /r/<code> page, which counts the view and redirects to the real URL."""
+    target = None
+    code = None
+    if site and PUBLIC_URL:
+        code = create_tracked_link(user_id, site["id"], site["domain"], url)
+        target = f"{PUBLIC_URL}/r/{code}"
+    data = await generate_protected_link(url, site, shorten_target=target)
+    data["track_code"] = code
+    return data
+
 def get_selected_site(user_id: int) -> dict | None:
     """Resolves what should be used to protect this user's next link:
     - None            -> direct protect (no shortener), either by explicit
@@ -362,6 +499,8 @@ def build_site_detail_text(site: dict) -> str:
         escape(added_on),
         f"📊 *{sc('Total Links Created')}*",
         str(links_count),
+        f"👁 *{sc('Total Views')}*",
+        str(get_site_views(site["id"])),
         "",
         f"🟢 *{sc('Status: Active & Protected')}*",
     ]))
@@ -685,11 +824,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(urls) == 1:
         url = urls[0]
         try:
-            data = await generate_protected_link(url, site)
+            data = await generate_tracked(user.id, url, site)
             if site:
                 increment_site_links(site["id"])
+            record_link(user.id, url, site, True, code=data.get("track_code"))
         except Exception as e:
             log.warning(f"Error processing {url}: {e}")
+            record_link(user.id, url, site, False, str(e))
             await processing_msg.delete()
             await update.message.reply_text(
                 bold_all("\n".join([
@@ -727,11 +868,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for i, url in enumerate(urls, 1):
         try:
-            data = await generate_protected_link(url, site)
+            data = await generate_tracked(user.id, url, site)
             if site:
                 increment_site_links(site["id"])
+            record_link(user.id, url, site, True, code=data.get("track_code"))
         except Exception as e:
             log.warning(f"Error processing {url}: {e}")
+            record_link(user.id, url, site, False, str(e))
             errors.append({"index": i, "url": url, "error": str(e)})
             continue
 
@@ -935,6 +1078,18 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"• {escape(u.get('full_name','?'))} \\| {escape(uname)} \\| `{u['user_id']}`")
     await update.message.reply_text(bold_all("\n".join(lines)), parse_mode=ParseMode.MARKDOWN_V2)
 
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    sc = lambda s: escape(smallcaps(s))
+    if is_admin(user.id):
+        text = build_global_stats_text()
+    elif is_approved(user.id):
+        text = build_stats_text(user.id)
+    else:
+        await update.message.reply_text(bold_all(f"🚫 {sc('You are not approved yet.')}"), parse_mode=ParseMode.MARKDOWN_V2)
+        return
+    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN_V2)
+
 # ── Inline button callbacks ───────────────────────────────────────────────────
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -971,6 +1126,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── Dashboard screen ──
     if query.data == "show_dashboard":
         await _edit_screen(query, build_dashboard_text(), build_dashboard_keyboard())
+        return
+
+    # ── Statistics & History (real data) ──
+    if query.data == "dash_stats":
+        await _edit_screen(query, build_stats_text(user.id), build_stats_keyboard(user.id))
+        return
+
+    if query.data == "dash_history":
+        await _edit_screen(query, build_history_text(user.id), build_dashboard_section_keyboard())
+        return
+
+    if query.data == "stats_global":
+        if not is_admin(user.id):
+            await query.answer("🚫 Admins only.", show_alert=True)
+            return
+        await _edit_screen(
+            query,
+            build_global_stats_text(),
+            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data="dash_stats")]]),
+        )
         return
 
     # ── Dashboard sub-sections (Statistics, Security, History, Logs, Settings) ──
@@ -1117,12 +1292,13 @@ def main():
     app.add_handler(CommandHandler("revoke", cmd_revoke))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("restart", cmd_restart))
+    app.add_handler(CommandHandler("stats", cmd_stats))
 
     # Inline buttons
     app.add_handler(CallbackQueryHandler(
         handle_callback,
         pattern=r"^(approve|deny):\d+$|^check_sub$|^show_help$|^show_about$|^show_dashboard$|^go_home$"
-                r"|^dash_(sites|stats|security|history|logs|settings)$"
+                r"|^stats_global$|^dash_(sites|stats|security|history|logs|settings)$"
                 r"|^site_add$|^site_view:\d+$|^site_delete:\d+$|^site_devapi:\d+$"
                 r"|^site_use:\d+$|^site_use_direct$",
     ))
