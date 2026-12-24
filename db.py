@@ -6,6 +6,8 @@ user-added shortener sites.
 import os
 import secrets
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from pymongo import MongoClient, ReturnDocument
@@ -31,6 +33,47 @@ tracked_col  = _db["tracked"]
 views_col    = _db["views"]
 
 _lock = threading.Lock()
+
+# ── Speed: short cache + parallel queries ─────────────────────────────────────
+# User and site records are read several times per tap. They are kept in memory
+# and dropped whenever this bot changes them. Assumes ONE running bot instance.
+CACHE_SECONDS = 60
+_cache: dict = {}
+_generation = 0
+_pool = ThreadPoolExecutor(max_workers=16)
+
+def _cached(key, load):
+    hit = _cache.get(key)
+    if hit and hit[0] > time.monotonic():
+        return hit[1]
+    generation = _generation
+    value = load()
+    with _lock:
+        if generation == _generation:   # nothing changed while we were reading
+            _cache[key] = (time.monotonic() + CACHE_SECONDS, value)
+    return value
+
+def _forget():
+    global _generation
+    with _lock:
+        _generation += 1
+        _cache.clear()
+
+def _parallel(**jobs) -> dict:
+    """Run independent queries at the same time instead of one after another."""
+    futures = {name: _pool.submit(job) for name, job in jobs.items()}
+    return {name: f.result() for name, f in futures.items()}
+
+def _writes(func):
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _forget()
+    return wrapper
+
+def _user_doc(user_id: int) -> dict:
+    return _cached(("user", user_id), lambda: users_col.find_one({"user_id": user_id}) or {})
 
 # Admin IDs from env — comma-separated list of Telegram user IDs
 _ADMIN_IDS: set[int] = set()
@@ -84,6 +127,9 @@ def get_admin_ids() -> list[int]:
 
 def save_user(user_id: int, username: str, full_name: str):
     """Upsert user record (does not change approved/pending status)."""
+    doc = _user_doc(user_id)
+    if doc and doc.get("username") == username and doc.get("full_name") == full_name:
+        return
     users_col.update_one(
         {"user_id": user_id},
         {
@@ -96,7 +142,9 @@ def save_user(user_id: int, username: str, full_name: str):
         },
         upsert=True,
     )
+    _forget()
 
+@_writes
 def add_pending_user(user_id: int, username: str, full_name: str):
     """Mark user as pending (if not already approved)."""
     existing = users_col.find_one({"user_id": user_id})
@@ -117,6 +165,7 @@ def add_pending_user(user_id: int, username: str, full_name: str):
         upsert=True,
     )
 
+@_writes
 def approve_user(user_id: int):
     users_col.update_one(
         {"user_id": user_id},
@@ -131,6 +180,7 @@ def approve_user(user_id: int):
         upsert=True,
     )
 
+@_writes
 def revoke_user(user_id: int):
     users_col.update_one(
         {"user_id": user_id},
@@ -140,8 +190,7 @@ def revoke_user(user_id: int):
 def is_approved(user_id: int) -> bool:
     if is_admin(user_id):
         return True
-    doc = users_col.find_one({"user_id": user_id})
-    return bool(doc and doc.get("approved"))
+    return bool(_user_doc(user_id).get("approved"))
 
 def get_pending_users() -> list[dict]:
     docs = users_col.find({"pending": True, "approved": False})
@@ -176,6 +225,7 @@ def get_user_info(user_id: int) -> dict | None:
 
 # ── Sites (user-added shortener sites) ────────────────────────────────────────
 
+@_writes
 def add_site(user_id: int, domain: str, api_key: str) -> int:
     """Add a new shortener site for a user. Returns the new site's id."""
     site_id = _next_site_id()
@@ -200,21 +250,23 @@ def _site_dict(d: dict) -> dict:
 
 def get_sites(user_id: int) -> list[dict]:
     """Returns all sites for a user, oldest first (index 1 = first/default site)."""
-    docs = sites_col.find({"user_id": user_id}).sort("id", 1)
-    return [_site_dict(d) for d in docs]
+    return _cached(("sites", user_id), lambda: [
+        _site_dict(d) for d in sites_col.find({"user_id": user_id}).sort("id", 1)
+    ])
 
 def get_site(site_id: int, user_id: int) -> dict | None:
-    d = sites_col.find_one({"id": site_id, "user_id": user_id})
-    return _site_dict(d) if d else None
+    return next((s for s in get_sites(user_id) if s["id"] == site_id), None)
 
 def get_default_site(user_id: int) -> dict | None:
     """Returns the user's first-added site (used automatically when protecting links)."""
-    d = sites_col.find_one({"user_id": user_id}, sort=[("id", 1)])
-    return _site_dict(d) if d else None
+    sites = get_sites(user_id)
+    return sites[0] if sites else None
 
+@_writes
 def increment_site_links(site_id: int):
     sites_col.update_one({"id": site_id}, {"$inc": {"links_count": 1}})
 
+@_writes
 def delete_site(site_id: int, user_id: int):
     sites_col.delete_one({"id": site_id, "user_id": user_id})
     # If the deleted site was the user's active choice, clear it so we
@@ -228,6 +280,7 @@ def delete_site(site_id: int, user_id: int):
 # mode: "shortener" (default) -> shorten via the active/default site, then protect
 #       "direct"              -> skip shortening, protect the original link only
 
+@_writes
 def set_user_mode(user_id: int, mode: str):
     """mode must be 'shortener' or 'direct'."""
     if mode not in ("shortener", "direct"):
@@ -246,9 +299,9 @@ def set_user_mode(user_id: int, mode: str):
     )
 
 def get_user_mode(user_id: int) -> str:
-    doc = users_col.find_one({"user_id": user_id})
-    return (doc or {}).get("mode") or "shortener"
+    return _user_doc(user_id).get("mode") or "shortener"
 
+@_writes
 def set_active_site(user_id: int, site_id: int):
     """Selects which of the user's shortener sites to use, and switches
     their mode to 'shortener' (in case they were on direct-protect)."""
@@ -266,8 +319,7 @@ def set_active_site(user_id: int, site_id: int):
     )
 
 def get_active_site_id(user_id: int) -> int | None:
-    doc = users_col.find_one({"user_id": user_id})
-    return (doc or {}).get("active_site_id")
+    return _user_doc(user_id).get("active_site_id")
 
 
 # ── Statistics ────────────────────────────────────────────────────────────────
@@ -308,75 +360,79 @@ def _top_sites(flt: dict, limit: int = 5) -> list[tuple[str, int]]:
 
 def get_user_stats(user_id: int) -> dict:
     base = {"user_id": user_id}
-    total   = _count(base)
-    success = _count({**base, "success": True})
-    last = links_col.find_one(base, sort=[("ts", -1)])
+    ok = {**base, "success": True}
+    r = _parallel(
+        total=lambda: _count(base),
+        success=lambda: _count(ok),
+        last=lambda: links_col.find_one(base, sort=[("ts", -1)]),
+        today=lambda: _count({**ok, "ts": {"$gte": _since(0)}}),
+        week=lambda: _count({**ok, "ts": {"$gte": _since(7)}}),
+        month=lambda: _count({**ok, "ts": {"$gte": _since(30)}}),
+        direct=lambda: _count({**ok, "mode": "direct"}),
+        shortener=lambda: _count({**ok, "mode": "shortener"}),
+        top_sites=lambda: _top_sites(base),
+        top_links=lambda: _top_tracked(user_id),
+    )
+    last = r.pop("last")
     return {
-        "total": total,
-        "success": success,
-        "failed": total - success,
-        "today": _count({**base, "success": True, "ts": {"$gte": _since(0)}}),
-        "week":  _count({**base, "success": True, "ts": {"$gte": _since(7)}}),
-        "month": _count({**base, "success": True, "ts": {"$gte": _since(30)}}),
-        "direct": _count({**base, "success": True, "mode": "direct"}),
-        "shortener": _count({**base, "success": True, "mode": "shortener"}),
-        "top_sites": _top_sites(base),
+        **r,
+        "failed": r["total"] - r["success"],
         "last_ts": last["ts"] if last else None,
         **_view_stats(base),
-        "top_links": _top_tracked(user_id),
     }
 
 def get_recent_links(user_id: int, limit: int = 10) -> list[dict]:
-    docs = links_col.find({"user_id": user_id}).sort("ts", -1).limit(limit)
+    docs = list(links_col.find({"user_id": user_id}).sort("ts", -1).limit(limit))
+    codes = [d["code"] for d in docs if d.get("code")]
+    views = {
+        t["code"]: t.get("views", 0)
+        for t in (tracked_col.find({"code": {"$in": codes}}) if codes else [])
+    }
     return [
         {
             "url": d.get("url", ""),
             "site_domain": d.get("site_domain", ""),
             "success": d.get("success", False),
             "ts": d.get("ts"),
-            "views": _views_for_code(d.get("code")),
+            "views": views.get(d.get("code")),
         }
         for d in docs
     ]
 
-def get_global_stats() -> dict:
-    total   = _count({})
-    success = _count({"success": True})
-    users_total    = users_col.count_documents({})
-    users_approved = users_col.count_documents({"approved": True})
-    users_pending  = users_col.count_documents({"pending": True, "approved": False})
-    active_7d = len(links_col.distinct("user_id", {"ts": {"$gte": _since(7)}}))
-
-    top_users = []
+def _top_users() -> list[tuple[str, int]]:
     pipeline = [
         {"$match": {"success": True}},
         {"$group": {"_id": "$user_id", "n": {"$sum": 1}}},
         {"$sort": {"n": -1}},
         {"$limit": 5},
     ]
-    for d in links_col.aggregate(pipeline):
-        u = users_col.find_one({"user_id": d["_id"]}) or {}
-        name = u.get("full_name") or u.get("username") or str(d["_id"])
-        top_users.append((name, d["n"]))
+    top = list(links_col.aggregate(pipeline))
+    users = {u["user_id"]: u for u in users_col.find({"user_id": {"$in": [d["_id"] for d in top]}})}
+    result = []
+    for d in top:
+        u = users.get(d["_id"], {})
+        result.append((u.get("full_name") or u.get("username") or str(d["_id"]), d["n"]))
+    return result
 
-    return {
-        "total": total,
-        "success": success,
-        "failed": total - success,
-        "today": _count({"success": True, "ts": {"$gte": _since(0)}}),
-        "week":  _count({"success": True, "ts": {"$gte": _since(7)}}),
-        "month": _count({"success": True, "ts": {"$gte": _since(30)}}),
-        "direct": _count({"success": True, "mode": "direct"}),
-        "shortener": _count({"success": True, "mode": "shortener"}),
-        "users_total": users_total,
-        "users_approved": users_approved,
-        "users_pending": users_pending,
-        "active_7d": active_7d,
-        "top_users": top_users,
-        "top_sites": _top_sites({}),
-        **_view_stats({}),
-        "top_view_sites": _top_view_sites({}),
-    }
+def get_global_stats() -> dict:
+    ok = {"success": True}
+    r = _parallel(
+        total=lambda: _count({}),
+        success=lambda: _count(ok),
+        users_total=lambda: users_col.count_documents({}),
+        users_approved=lambda: users_col.count_documents({"approved": True}),
+        users_pending=lambda: users_col.count_documents({"pending": True, "approved": False}),
+        active_7d=lambda: len(links_col.distinct("user_id", {"ts": {"$gte": _since(7)}})),
+        top_users=_top_users,
+        today=lambda: _count({**ok, "ts": {"$gte": _since(0)}}),
+        week=lambda: _count({**ok, "ts": {"$gte": _since(7)}}),
+        month=lambda: _count({**ok, "ts": {"$gte": _since(30)}}),
+        direct=lambda: _count({**ok, "mode": "direct"}),
+        shortener=lambda: _count({**ok, "mode": "shortener"}),
+        top_sites=lambda: _top_sites({}),
+        top_view_sites=lambda: _top_view_sites({}),
+    )
+    return {**r, "failed": r["total"] - r["success"], **_view_stats({})}
 
 
 # ── Shortener view tracking (the "last redirecting page") ─────────────────────
@@ -437,13 +493,15 @@ def _views_for_code(code: str | None) -> int | None:
 
 def _view_stats(flt: dict) -> dict:
     base = {**flt, "is_bot": False}
-    return {
-        "views_total":  views_col.count_documents(base),
-        "views_unique": views_col.count_documents({**base, "unique": True}),
-        "views_today":  views_col.count_documents({**base, "ts": {"$gte": _since(0)}}),
-        "views_week":   views_col.count_documents({**base, "ts": {"$gte": _since(7)}}),
-        "views_month":  views_col.count_documents({**base, "ts": {"$gte": _since(30)}}),
-    }
+    def count(extra):
+        return lambda: views_col.count_documents({**base, **extra})
+    return _parallel(
+        views_total=count({}),
+        views_unique=count({"unique": True}),
+        views_today=count({"ts": {"$gte": _since(0)}}),
+        views_week=count({"ts": {"$gte": _since(7)}}),
+        views_month=count({"ts": {"$gte": _since(30)}}),
+    )
 
 def _top_view_sites(flt: dict, limit: int = 5) -> list[tuple[str, int]]:
     pipeline = [
