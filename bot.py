@@ -6,6 +6,7 @@ authorization, and force subscribe.
 
 import os
 import sys
+import asyncio
 import random
 import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -18,6 +19,7 @@ from telegram.ext import (
     filters,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.helpers import escape_markdown
 from db import (
     is_approved,
@@ -391,7 +393,7 @@ async def generate_tracked(user_id: int, url: str, site: dict | None) -> dict:
     target = None
     code = None
     if site and PUBLIC_URL:
-        code = create_tracked_link(user_id, site["id"], site["domain"], url)
+        code = await asyncio.to_thread(create_tracked_link, user_id, site["id"], site["domain"], url)
         target = f"{PUBLIC_URL}/r/{code}"
     data = await generate_protected_link(url, site, shorten_target=target)
     data["track_code"] = code
@@ -589,18 +591,22 @@ def build_bulk_formatted_text(message, url_map: dict[str, str]) -> str:
 
 async def _edit_screen(query, text: str, keyboard: InlineKeyboardMarkup):
     """Edit the caption if the message is a photo (banner), otherwise edit the text."""
-    if query.message.photo:
-        await query.edit_message_caption(
-            caption=text,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=keyboard,
-        )
-    else:
-        await query.edit_message_text(
-            text,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=keyboard,
-        )
+    try:
+        if query.message.photo:
+            await query.edit_message_caption(
+                caption=text,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=keyboard,
+            )
+        else:
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=keyboard,
+            )
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
 
 # ── Force Subscribe ───────────────────────────────────────────────────────────
 
@@ -641,17 +647,17 @@ async def send_force_sub_message(update: Update):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    save_user(user.id, user.username or "", user.full_name or "")
+    await asyncio.to_thread(save_user, user.id, user.username or "", user.full_name or "")
 
     if not await is_subscribed(context.bot, user.id):
         await send_force_sub_message(update)
         return
 
-    if not is_approved(user.id):
-        add_pending_user(user.id, user.username or "", user.full_name or "")
+    if not await asyncio.to_thread(is_approved, user.id):
+        await asyncio.to_thread(add_pending_user, user.id, user.username or "", user.full_name or "")
         await notify_admins_new_user(context, user)
 
-    caption = build_welcome_text(user, context)
+    caption = await asyncio.to_thread(build_welcome_text, user, context)
     keyboard = build_home_keyboard(user)
 
     if BANNER_IMAGE_URL:
@@ -679,7 +685,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_subscribed(context.bot, user.id):
         await send_force_sub_message(update)
         return
-    if not is_approved(user.id):
+    if not await asyncio.to_thread(is_approved, user.id):
         await update.message.reply_text("⏳ You're not approved yet. Please wait for admin approval.")
         return
 
@@ -690,11 +696,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Quick access to switch between shortener sites / direct protect."""
     user = update.effective_user
-    sites = get_sites(user.id)
+    sites = await asyncio.to_thread(get_sites, user.id)
     await update.message.reply_text(
-        build_sites_text(sites, user.id),
+        await asyncio.to_thread(build_sites_text, sites, user.id),
         parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=build_sites_keyboard(sites, user.id),
+        reply_markup=await asyncio.to_thread(build_sites_keyboard, sites, user.id),
     )
 
 
@@ -708,25 +714,25 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(bold_all("Nothing to cancel\\."), parse_mode=ParseMode.MARKDOWN_V2)
         return
 
-    sites = get_sites(user.id)
+    sites = await asyncio.to_thread(get_sites, user.id)
     await update.message.reply_text(bold_all("❌ Cancelled\\."), parse_mode=ParseMode.MARKDOWN_V2)
     await update.message.reply_text(
-        build_sites_text(sites, user.id),
+        await asyncio.to_thread(build_sites_text, sites, user.id),
         parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=build_sites_keyboard(sites, user.id),
+        reply_markup=await asyncio.to_thread(build_sites_keyboard, sites, user.id),
     )
 
 # ── Message handler (URL processing) ─────────────────────────────────────────
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    save_user(user.id, user.username or "", user.full_name or "")
+    await asyncio.to_thread(save_user, user.id, user.username or "", user.full_name or "")
 
     if not await is_subscribed(context.bot, user.id):
         await send_force_sub_message(update)
         return
 
-    if not is_approved(user.id):
+    if not await asyncio.to_thread(is_approved, user.id):
         await update.message.reply_text(
             bold_all("\n".join([
                 "⏳ *Pending Approval*",
@@ -736,7 +742,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ])),
             parse_mode=ParseMode.MARKDOWN_V2,
         )
-        add_pending_user(user.id, user.username or "", user.full_name or "")
+        await asyncio.to_thread(add_pending_user, user.id, user.username or "", user.full_name or "")
         await notify_admins_new_user(context, user)
         return
 
@@ -781,9 +787,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not domain:
                 await update.message.reply_text(bold_all("❌ Something went wrong — please tap ➕ Add Shortener again\\."), parse_mode=ParseMode.MARKDOWN_V2)
                 return
-            new_site_id = add_site(user.id, domain, value)
-            sites = get_sites(user.id)
-            new_site = get_site(new_site_id, user.id) if new_site_id else None
+            new_site_id = await asyncio.to_thread(add_site, user.id, domain, value)
+            sites = await asyncio.to_thread(get_sites, user.id)
+            new_site = await asyncio.to_thread(get_site, new_site_id, user.id) if new_site_id else None
             new_site_name = site_display_name(new_site["domain"]) if new_site else site_display_name(domain)
             confirm_text = bold_all("\n".join([
                 "✅ *Shortener site added\\!*",
@@ -818,7 +824,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=ParseMode.MARKDOWN_V2,
     )
 
-    site = get_selected_site(user.id)
+    site = await asyncio.to_thread(get_selected_site, user.id)
 
     # ── Single link: rich "Link Protected Successfully" card ──────────────────
     if len(urls) == 1:
@@ -826,11 +832,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             data = await generate_tracked(user.id, url, site)
             if site:
-                increment_site_links(site["id"])
-            record_link(user.id, url, site, True, code=data.get("track_code"))
+                await asyncio.to_thread(increment_site_links, site["id"])
+            await asyncio.to_thread(record_link, user.id, url, site, True, code=data.get("track_code"))
         except Exception as e:
             log.warning(f"Error processing {url}: {e}")
-            record_link(user.id, url, site, False, str(e))
+            await asyncio.to_thread(record_link, user.id, url, site, False, str(e))
             await processing_msg.delete()
             await update.message.reply_text(
                 bold_all("\n".join([
@@ -870,11 +876,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             data = await generate_tracked(user.id, url, site)
             if site:
-                increment_site_links(site["id"])
-            record_link(user.id, url, site, True, code=data.get("track_code"))
+                await asyncio.to_thread(increment_site_links, site["id"])
+            await asyncio.to_thread(record_link, user.id, url, site, True, code=data.get("track_code"))
         except Exception as e:
             log.warning(f"Error processing {url}: {e}")
-            record_link(user.id, url, site, False, str(e))
+            await asyncio.to_thread(record_link, user.id, url, site, False, str(e))
             errors.append({"index": i, "url": url, "error": str(e)})
             continue
 
@@ -954,7 +960,7 @@ async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(user.id):
         await update.message.reply_text(bold_all(f"🚫 {sc('Admin only command.')}"), parse_mode=ParseMode.MARKDOWN_V2)
         return
-    pending = get_pending_users()
+    pending = await asyncio.to_thread(get_pending_users)
     if not pending:
         await update.message.reply_text(bold_all(sc("No pending users.")), parse_mode=ParseMode.MARKDOWN_V2)
         return
@@ -988,8 +994,8 @@ async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text(bold_all(sc("Invalid user ID.")), parse_mode=ParseMode.MARKDOWN_V2)
         return
-    approve_user(target_id)
-    info = get_user_info(target_id)
+    await asyncio.to_thread(approve_user, target_id)
+    info = await asyncio.to_thread(get_user_info, target_id)
     name = escape(info.get("full_name", "Unknown")) if info else str(target_id)
     await update.message.reply_text(
         bold_all(f"✅ {sc('User')} {name} \\(`{target_id}`\\) {sc('has been approved.')}"),
@@ -1022,7 +1028,7 @@ async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text(bold_all(sc("Invalid user ID.")), parse_mode=ParseMode.MARKDOWN_V2)
         return
-    revoke_user(target_id)
+    await asyncio.to_thread(revoke_user, target_id)
     await update.message.reply_text(
         bold_all(f"🚫 {sc('User')} `{target_id}` {sc('access has been revoked.')}"),
         parse_mode=ParseMode.MARKDOWN_V2,
@@ -1067,7 +1073,7 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(user.id):
         await update.message.reply_text(bold_all(f"🚫 {sc('Admin only command.')}"), parse_mode=ParseMode.MARKDOWN_V2)
         return
-    users = get_all_users()
+    users = await asyncio.to_thread(get_all_users)
     approved = [u for u in users if u.get("approved")]
     if not approved:
         await update.message.reply_text(bold_all(sc("No approved users yet.")), parse_mode=ParseMode.MARKDOWN_V2)
@@ -1082,9 +1088,9 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     sc = lambda s: escape(smallcaps(s))
     if is_admin(user.id):
-        text = build_global_stats_text()
-    elif is_approved(user.id):
-        text = build_stats_text(user.id)
+        text = await asyncio.to_thread(build_global_stats_text)
+    elif await asyncio.to_thread(is_approved, user.id):
+        text = await asyncio.to_thread(build_stats_text, user.id)
     else:
         await update.message.reply_text(bold_all(f"🚫 {sc('You are not approved yet.')}"), parse_mode=ParseMode.MARKDOWN_V2)
         return
@@ -1092,14 +1098,23 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── Inline button callbacks ───────────────────────────────────────────────────
 
+OWN_ANSWER = (
+    "check_sub", "stats_global", "site_view:", "site_devapi:", "site_delete:",
+    "site_use:", "site_use_direct", "site_info_direct", "approve:", "deny:",
+)
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = query.from_user
-    await query.answer()
+    # Telegram accepts one answer per tap. These buttons answer in their own
+    # branch (to show a popup); all others are answered right away.
+    if not query.data.startswith(OWN_ANSWER):
+        await query.answer()
 
     # ── "I Joined" button for force subscribe ──
     if query.data == "check_sub":
         if await is_subscribed(context.bot, user.id):
+            await query.answer()
             await query.edit_message_text(
                 bold_all("✅ Thanks for joining\\! You can now use the bot\\.\n\nSend /start to begin\\."),
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -1130,20 +1145,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ── Statistics & History (real data) ──
     if query.data == "dash_stats":
-        await _edit_screen(query, build_stats_text(user.id), build_stats_keyboard(user.id))
+        await _edit_screen(query, await asyncio.to_thread(build_stats_text, user.id), build_stats_keyboard(user.id))
         return
 
     if query.data == "dash_history":
-        await _edit_screen(query, build_history_text(user.id), build_dashboard_section_keyboard())
+        await _edit_screen(query, await asyncio.to_thread(build_history_text, user.id), build_dashboard_section_keyboard())
         return
 
     if query.data == "stats_global":
         if not is_admin(user.id):
             await query.answer("🚫 Admins only.", show_alert=True)
             return
+        await query.answer()
         await _edit_screen(
             query,
-            build_global_stats_text(),
+            await asyncio.to_thread(build_global_stats_text),
             InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data="dash_stats")]]),
         )
         return
@@ -1159,8 +1175,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ── Sites Manager ──
     if query.data == "dash_sites":
-        sites = get_sites(user.id)
-        await _edit_screen(query, build_sites_text(sites, user.id), build_sites_keyboard(sites, user.id))
+        sites = await asyncio.to_thread(get_sites, user.id)
+        await _edit_screen(query, await asyncio.to_thread(build_sites_text, sites, user.id), await asyncio.to_thread(build_sites_keyboard, sites, user.id))
         return
 
     if query.data == "site_add":
@@ -1176,30 +1192,32 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if query.data.startswith("site_view:"):
         site_id = int(query.data.split(":")[1])
-        site = get_site(site_id, user.id)
+        site = await asyncio.to_thread(get_site, site_id, user.id)
         if not site:
             await query.answer("❌ Site not found.", show_alert=True)
             return
-        selected = get_selected_site(user.id)
+        await query.answer()
+        selected = await asyncio.to_thread(get_selected_site, user.id)
         is_active = bool(selected and selected["id"] == site_id)
-        await _edit_screen(query, build_site_detail_text(site), build_site_detail_keyboard(site_id, is_active))
+        await _edit_screen(query, await asyncio.to_thread(build_site_detail_text, site), build_site_detail_keyboard(site_id, is_active))
         return
 
     if query.data.startswith("site_devapi:"):
         site_id = int(query.data.split(":")[1])
-        site = get_site(site_id, user.id)
+        site = await asyncio.to_thread(get_site, site_id, user.id)
         if not site:
             await query.answer("❌ Site not found.", show_alert=True)
             return
+        await query.answer()
         await _edit_screen(query, build_site_devapi_text(site), build_site_devapi_keyboard(site_id))
         return
 
     if query.data.startswith("site_delete:"):
         site_id = int(query.data.split(":")[1])
-        delete_site(site_id, user.id)
+        await asyncio.to_thread(delete_site, site_id, user.id)
         await query.answer("🗑️ Site deleted.")
-        sites = get_sites(user.id)
-        await _edit_screen(query, build_sites_text(sites, user.id), build_sites_keyboard(sites, user.id))
+        sites = await asyncio.to_thread(get_sites, user.id)
+        await _edit_screen(query, await asyncio.to_thread(build_sites_text, sites, user.id), await asyncio.to_thread(build_sites_keyboard, sites, user.id))
         return
         
     if query.data == "site_info_direct":
@@ -1209,27 +1227,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── Select which shortener protects the user's links ──
     if query.data.startswith("site_use:"):
         site_id = int(query.data.split(":")[1])
-        site = get_site(site_id, user.id)
+        site = await asyncio.to_thread(get_site, site_id, user.id)
         if not site:
             await query.answer("❌ Site not found.", show_alert=True)
             return
-        set_active_site(user.id, site_id)
+        await asyncio.to_thread(set_active_site, user.id, site_id)
         await query.answer(f"⭐ Now using {site_display_name(site['domain'])} to shorten your links.")
-        sites = get_sites(user.id)
-        await _edit_screen(query, build_sites_text(sites, user.id), build_sites_keyboard(sites, user.id))
+        sites = await asyncio.to_thread(get_sites, user.id)
+        await _edit_screen(query, await asyncio.to_thread(build_sites_text, sites, user.id), await asyncio.to_thread(build_sites_keyboard, sites, user.id))
         return
 
     # ── Switch to plain protection, no shortener ──
     if query.data == "site_use_direct":
-        set_user_mode(user.id, "direct")
+        await asyncio.to_thread(set_user_mode, user.id, "direct")
         await query.answer("🛡️ Now using Direct Protect — links won't be shortened.")
-        sites = get_sites(user.id)
-        await _edit_screen(query, build_sites_text(sites, user.id), build_sites_keyboard(sites, user.id))
+        sites = await asyncio.to_thread(get_sites, user.id)
+        await _edit_screen(query, await asyncio.to_thread(build_sites_text, sites, user.id), await asyncio.to_thread(build_sites_keyboard, sites, user.id))
         return
 
     # ── Home button — go back to start message ──
     if query.data == "go_home":
-        await _edit_screen(query, build_welcome_text(user, context), build_home_keyboard(user))
+        await _edit_screen(query, await asyncio.to_thread(build_welcome_text, user, context), build_home_keyboard(user))
         return
 
     # ── Approve / Deny buttons (admin only) ──
@@ -1237,14 +1255,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🚫 Not authorized.", show_alert=True)
         return
 
+    await query.answer()
     action, target_str = query.data.split(":", 1)
     target_id = int(target_str)
-    info = get_user_info(target_id)
+    info = await asyncio.to_thread(get_user_info, target_id)
     name = info.get("full_name", str(target_id)) if info else str(target_id)
     sc = lambda s: escape(smallcaps(s))
 
     if action == "approve":
-        approve_user(target_id)
+        await asyncio.to_thread(approve_user, target_id)
         await query.edit_message_text(
             bold_all(f"✅ {sc('Approved:')} {escape(name)} \\(`{target_id}`\\)"),
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -1262,7 +1281,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
     elif action == "deny":
-        revoke_user(target_id)
+        await asyncio.to_thread(revoke_user, target_id)
         await query.edit_message_text(
             bold_all(f"❌ {sc('Denied:')} {escape(name)} \\(`{target_id}`\\)"),
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -1280,7 +1299,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     from health import start_health_server
     start_health_server()
-    app = Application.builder().token(BOT_TOKEN).post_init(notify_admins_on_startup).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(notify_admins_on_startup)
+        .build()
+    )
 
     # Commands
     app.add_handler(CommandHandler("start", cmd_start))
@@ -1300,7 +1325,7 @@ def main():
         pattern=r"^(approve|deny):\d+$|^check_sub$|^show_help$|^show_about$|^show_dashboard$|^go_home$"
                 r"|^stats_global$|^dash_(sites|stats|security|history|logs|settings)$"
                 r"|^site_add$|^site_view:\d+$|^site_delete:\d+$|^site_devapi:\d+$"
-                r"|^site_use:\d+$|^site_use_direct$",
+                r"|^site_use:\d+$|^site_use_direct$|^site_info_direct$",
     ))
 
     # Messages (plain text, or a photo sent with a link-containing caption)
