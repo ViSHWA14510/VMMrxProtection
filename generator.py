@@ -14,22 +14,32 @@ ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 
 TIMEOUT = aiohttp.ClientTimeout(total=30)
 
+_session: aiohttp.ClientSession | None = None
+
+
+def _get_session() -> aiohttp.ClientSession:
+    """One shared session, so connections are reused instead of reopened."""
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(timeout=TIMEOUT, cookie_jar=aiohttp.DummyCookieJar())
+    return _session
+
 
 async def _vercel_protect(destination: str) -> dict:
     """POST to /api/direct -> returns { success, protected_url, short_protected_url, original_url }"""
     if not SITE_URL or not ADMIN_KEY:
         raise ValueError("SITE_URL or ADMIN_KEY is not set.")
 
-    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        async with session.post(
-            f"{SITE_URL}/api/direct",
-            json={"url": destination},
-            headers={"Content-Type": "application/json", "x-admin-key": ADMIN_KEY},
-        ) as resp:
-            data = await resp.json(content_type=None)
-            if not resp.ok or not data.get("success"):
-                raise ValueError(data.get("error", f"API error {resp.status}"))
-            return data
+    session = _get_session()
+    async with session.post(
+        f"{SITE_URL}/api/direct",
+        json={"url": destination},
+        headers={"Content-Type": "application/json", "x-admin-key": ADMIN_KEY},
+    ) as resp:
+        data = await resp.json(content_type=None)
+        if not resp.ok or not data.get("success"):
+            raise ValueError(data.get("error", f"API error {resp.status}"))
+        return data
 
 
 async def shorten_with_site(url: str, domain: str, api_key: str) -> str:
@@ -44,15 +54,15 @@ async def shorten_with_site(url: str, domain: str, api_key: str) -> str:
 
     base = domain.rstrip("/")
 
-    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        async with session.get(
-            f"{base}/api",
-            params={"api": api_key, "url": url, "format": "json"},
-        ) as resp:
-            data = await resp.json(content_type=None)
-            if not resp.ok or data.get("status") != "success":
-                raise ValueError(data.get("message", f"Shortener API error {resp.status}"))
-            return data["shortenedUrl"]
+    session = _get_session()
+    async with session.get(
+        f"{base}/api",
+        params={"api": api_key, "url": url, "format": "json"},
+    ) as resp:
+        data = await resp.json(content_type=None)
+        if not resp.ok or data.get("status") != "success":
+            raise ValueError(data.get("message", f"Shortener API error {resp.status}"))
+        return data["shortenedUrl"]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
